@@ -1,0 +1,143 @@
+name: Build Yosys (Ubuntu 24.04 x86_64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repository:
+        description: Source repository (owner/name)
+        required: true
+        default: YosysHQ/yosys
+        type: string
+      yosys_ref:
+        description: Yosys tag, branch, or commit to build
+        required: true
+        default: v0.70
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # The 24.04 runner targets the Ubuntu 24.04 ABI, including 24.04.5.
+    runs-on: ubuntu-24.04
+    # Use Ubuntu's own toolchain and libraries instead of runner-specific ones.
+    container: ubuntu:24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      # Install git before checkout so recursive submodule checkout is available.
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            bison build-essential ca-certificates clang cmake flex gawk git \
+            libffi-dev libfl-dev libreadline-dev lld ninja-build \
+            pkg-config python3 tcl-dev zlib1g-dev
+
+      - name: Check out Yosys and all submodules
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.source_repository }}
+          ref: ${{ inputs.yosys_ref }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Trust checkout and verify Git submodules
+        run: |
+          # Checkout uses a temporary Git config; persist trust for later steps.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git submodule foreach --recursive \
+            'git config --global --add safe.directory "$toplevel/$sm_path"'
+          git submodule sync --recursive
+          git submodule update --init --recursive
+          git rev-parse --verify HEAD
+          git describe --tags --always
+          git -C abc rev-parse --verify HEAD
+          git submodule status --recursive
+
+      - name: Configure Release build
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="-march=x86-64 -mtune=generic" \
+            -DCMAKE_CXX_FLAGS="-march=x86-64 -mtune=generic" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld" \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DYOSYS_USE_BUNDLED_LIBS=ON \
+            -DYOSYS_INSTALL_LIBRARY=ON \
+            -DYOSYS_ENABLE_UNIT_TESTS=OFF \
+            -DYOSYS_WITH_PYTHON=OFF \
+            -DYOSYS_WITHOUT_SLANG=OFF
+
+      - name: Build
+        # Limit parallelism to keep peak memory manageable on standard runners.
+        run: cmake --build build --parallel 2
+
+      - name: Stage installation
+        run: DESTDIR="$GITHUB_WORKSPACE/stage" cmake --install build --strip
+
+      - name: Smoke test the installed Yosys and ABC
+        run: |
+          yosys_bin="$GITHUB_WORKSPACE/stage/usr/local/bin/yosys"
+          "$yosys_bin" -V
+          test -x "$GITHUB_WORKSPACE/stage/usr/local/bin/yosys-abc"
+          test -f "$GITHUB_WORKSPACE/stage/usr/local/share/yosys/simcells.v"
+
+          smoke_dir=$(mktemp -d)
+          cd "$smoke_dir"
+          cat > smoke.v <<'VERILOG'
+          module smoke(input clk, input [3:0] a, b, output reg [4:0] q);
+            always @(posedge clk)
+              q <= a + b;
+          endmodule
+          VERILOG
+          "$yosys_bin" -Q -T -p \
+            'read_verilog smoke.v; synth -top smoke; check -assert; write_json smoke.json'
+
+      - name: Package installation
+        run: |
+          source_commit=$(git rev-parse HEAD)
+          package_name="yosys-ubuntu-24.04-x86_64-${source_commit:0:12}"
+          package_root="$GITHUB_WORKSPACE/stage/usr/local"
+          package_docs="$package_root/share/doc/yosys"
+          mkdir -p dist "$package_docs"
+          install -m 644 COPYING "$package_docs/COPYING"
+          cat > "$package_docs/INSTALL.txt" <<'INSTALL'
+          Yosys for Ubuntu 24.04 / 24.04.5 x86_64
+
+          Install runtime dependencies:
+            sudo apt-get update
+            sudo apt-get install -y libffi8 libreadline8t64 libstdc++6 python3 tcl8.6 zlib1g
+
+          Extract the archive into /usr/local:
+            sudo tar -xzf yosys-ubuntu-24.04-x86_64-<commit>.tar.gz -C /usr/local
+            /usr/local/bin/yosys -V
+
+          The installation includes bin/, lib/yosys/, and share/yosys/.
+          Use /usr/local so that yosys-config's embedded paths remain valid.
+          INSTALL
+          git rev-parse HEAD > "$package_docs/BUILD_COMMIT.txt"
+          git describe --tags --always > "$package_docs/BUILD_VERSION.txt"
+          tar -C "$package_root" -czf "dist/$package_name.tar.gz" .
+          cd dist
+          sha256sum "$package_name.tar.gz" > "$package_name.tar.gz.sha256"
+
+      - name: Upload binary archive and checksum
+        uses: actions/upload-artifact@v7
+        with:
+          name: yosys-ubuntu-24.04-x86_64
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
